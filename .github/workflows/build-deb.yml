@@ -1,0 +1,24 @@
+name: Build modified GraceSplit package
+on:
+  push:
+    branches: [feature/icon-swipe-split]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+      - name: Set up Theos and iOS SDKs
+        uses: Randomblock1/theos-action@main
+      - name: Build rootless Debian package
+        run: make clean package ARCHS="arm64 arm64e" FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+      - name: Upload Debian packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: gracesplit-icon-swipe-rootless-deb
+          path: packages/*.deb
+          if-no-files-found: error
+          retention-days: 30
