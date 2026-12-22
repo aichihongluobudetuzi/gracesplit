@@ -1,0 +1,20 @@
+#!/bin/sh
+exec 2>/dev/null
+case "$1" in
+  remove|purge) ;;
+  *) exit 0 ;;
+esac
+ROOT=/
+[ -d /rootfs/var/mobile ] && ROOT=/rootfs/
+CLIPS="${ROOT}var/mobile/Library/WebClips"
+if [ -d "$CLIPS" ]; then
+  for clip in "$CLIPS"/*.webclip; do
+    [ -f "$clip/Info.plist" ] || continue
+    if grep -a -q -e '127.0.0.1:18094/hxssplit' -e '127.0.0.1:18090/hxssplit' "$clip/Info.plist"; then
+      rm -f "$clip/Info.plist" "$clip/icon.png" || true
+      rmdir "$clip" || true
+    fi
+  done
+fi
+rm -rf "${ROOT}var/mobile/Library/Caches/hxs-split-groups" || true
+exit 0
