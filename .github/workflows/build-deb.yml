@@ -8,10 +8,6 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        scheme: [rootless, rootful]
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
@@ -22,20 +18,24 @@ jobs:
       - name: Build package
         run: |
           set -o pipefail
-          make clean package ARCHS="arm64 arm64e" FINALPACKAGE=1 \
-            ${{ matrix.scheme == 'rootless' && 'THEOS_PACKAGE_SCHEME=rootless' || 'THEOS_PACKAGE_SCHEME=' }} \
-            2>&1 | tee build-${{ matrix.scheme }}.log
+          make clean package \
+            ARCHS="arm64 arm64e" \
+            FINALPACKAGE=1 \
+            THEOS_PACKAGE_SCHEME=rootless \
+            GS_PAC_CFLAGS= \
+            GS_REL_CFLAGS= \
+            2>&1 | tee build.log
       - name: Upload build log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: build-log-${{ matrix.scheme }}
-          path: build-${{ matrix.scheme }}.log
+          name: build-log
+          path: build.log
           if-no-files-found: warn
       - name: Upload Debian package
         uses: actions/upload-artifact@v4
         with:
-          name: gracesplit-icon-swipe-${{ matrix.scheme }}-deb
+          name: gracesplit-icon-swipe-rootless-deb
           path: packages/*.deb
           if-no-files-found: error
           retention-days: 30
