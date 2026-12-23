@@ -11,7 +11,9 @@ permissions:
 jobs:
   package:
     name: Theos rootless deb
-    runs-on: macos-latest
+    runs-on: ubuntu-22.04
+    env:
+      THEOS: /home/runner/theos
     steps:
       - name: Check out the repository
         uses: actions/checkout@v4
@@ -19,21 +21,24 @@ jobs:
       - name: Install the build tools
         run: |
           set -euo pipefail
-          brew install dpkg ldid make
-          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+          sudo apt-get update
+          sudo apt-get install -y build-essential fakeroot rsync curl perl zip git libxml2 xz-utils
+          sudo apt-get install -y libtinfo5 || sudo apt-get install -y libtinfo6
 
-      - name: Set up Theos and an iOS SDK
+      - name: Set up Theos with the iOS toolchain and SDK
         run: |
           set -euo pipefail
-          git clone --recursive https://github.com/theos/theos "$RUNNER_TEMP/theos"
-          echo "THEOS=$RUNNER_TEMP/theos" >> "$GITHUB_ENV"
-          mkdir -p "$RUNNER_TEMP/theos/sdks"
-          curl -fL https://github.com/theos/sdks/archive/refs/heads/master.tar.gz -o "$RUNNER_TEMP/sdks.tar.gz"
-          mkdir -p "$RUNNER_TEMP/sdks"
-          tar -xzf "$RUNNER_TEMP/sdks.tar.gz" -C "$RUNNER_TEMP/sdks"
-          cp -R "$RUNNER_TEMP"/sdks/sdks-master/*.sdk "$RUNNER_TEMP/theos/sdks/"
-          ls -1 "$RUNNER_TEMP/theos/sdks"
-          ls -1 "$RUNNER_TEMP/theos/bin" | head -n 20
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+          mkdir -p "$THEOS/toolchain"
+          curl -fL https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz -o /tmp/toolchain.tar.xz
+          tar -xJf /tmp/toolchain.tar.xz -C "$THEOS/toolchain"
+          if [ ! -x "$THEOS/toolchain/linux/iphone/bin/clang" ]; then
+            echo "::error title=Toolchain missing::\$THEOS/toolchain/linux/iphone/bin/clang did not appear after unpacking"
+            ls -1 "$THEOS/toolchain" || true
+            exit 1
+          fi
+          "$THEOS/bin/install-sdk" latest
+          ls -1 "$THEOS/sdks"
 
       - name: Check the control fields
         run: |
@@ -52,17 +57,16 @@ jobs:
       - name: Build the package
         run: |
           set -euo pipefail
-          export PATH="$THEOS/bin:$(brew --prefix make)/libexec/gnubin:$PATH"
+          export PATH="$THEOS/toolchain/linux/iphone/bin:$THEOS/bin:$PATH"
+          signer="true"
           if [ -x "$THEOS/bin/ldid" ]; then
-            echo "signer: theos ldid"
+            signer="$THEOS/bin/ldid"
           elif command -v ldid >/dev/null; then
-            echo "signer: homebrew ldid"
-          else
-            echo "::error title=No signing tool::neither THEOS/bin/ldid nor homebrew ldid is present"
-            exit 1
+            signer="ldid"
           fi
-          if ! make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless 2>&1 | tee /tmp/build.log; then
-            tail -n 15 /tmp/build.log | sed 's/%/%25/g' | sed 's/\r//g' | awk 'BEGIN{ORS="%0A"} {print}' > /tmp/annotation.txt
+          echo "signer: $signer"
+          if ! make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless TARGET_CODESIGN="$signer" 2>&1 | tee /tmp/build.log; then
+            tail -n 20 /tmp/build.log | sed 's/%/%25/g' | sed 's/\r//g' | awk 'BEGIN{ORS="%0A"} {print}' > /tmp/annotation.txt
             echo "::error title=make package failed::$(cut -c1-1400 /tmp/annotation.txt)"
             exit 1
           fi
@@ -75,7 +79,8 @@ jobs:
             exit 1
           fi
           ls -l packages/*.deb
-          shasum -a 256 packages/*.deb
+          sha256sum packages/*.deb
+          dpkg-deb -I packages/*.deb | head -n 20
 
       - name: Upload the package
         uses: actions/upload-artifact@v4
