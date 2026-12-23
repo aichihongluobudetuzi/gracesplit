@@ -11,7 +11,7 @@ permissions:
 jobs:
   package:
     name: Theos rootless deb
-    runs-on: macos-14
+    runs-on: macos-13
     env:
       THEOS: /opt/theos
     steps:
