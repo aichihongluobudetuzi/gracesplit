@@ -1,0 +1,80 @@
+name: Build package
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Theos rootless deb
+    runs-on: macos-14
+    env:
+      THEOS: /opt/theos
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install Theos and dpkg-deb
+        run: |
+          set -euo pipefail
+          brew install dpkg ldid
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+          ls -l "$THEOS/bin" || true
+
+      - name: Check the control fields
+        run: |
+          set -euo pipefail
+          module=$(grep -E '^Package:' control | head -n 1 | cut -d' ' -f2- || true)
+          version=$(grep -E '^Version:' control | head -n 1 | cut -d' ' -f2- || true)
+          arch=$(grep -E '^Architecture:' control | head -n 1 | cut -d' ' -f2- || true)
+          {
+            echo "package: ${module:-<missing>}"
+            echo "version: ${version:-<missing>}"
+            echo "architecture: ${arch:-<missing>}"
+          } | tee /tmp/control-summary.txt | while read -r line; do echo "$line"; done
+          for field in "$module" "$version" "$arch"; do
+            if [ -z "$field" ]; then
+              echo "::error title=control file incomplete::one of Package, Version or Architecture is missing%0A$(tr '\n' '%0A' < /tmp/control-summary.txt)"
+              exit 1
+            fi
+          done
+
+      - name: Build the package
+        run: |
+          set -euo pipefail
+          export PATH="$THEOS/bin:$PATH"
+          if [ -x "$THEOS/bin/ldid" ]; then
+            signer="theos ldid"
+          elif command -v ldid >/dev/null; then
+            signer="homebrew ldid"
+          else
+            echo "::error title=No signing tool::neither THEOS/bin/ldid nor homebrew ldid is present"
+            exit 1
+          fi
+          echo "signer: $signer"
+          if ! make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless 2>&1 | tee /tmp/build.log; then
+            tail -n 15 /tmp/build.log | sed 's/%/%25/g' | sed 's/\r//g' | awk 'BEGIN{ORS="%0A"} {print}' > /tmp/annotation.txt
+            echo "::error title=make package failed::$(cut -c1-1400 /tmp/annotation.txt)"
+            exit 1
+          fi
+
+      - name: List the built packages
+        run: |
+          set -euo pipefail
+          if ! compgen -G "packages/*.deb" > /dev/null; then
+            echo "::error title=No package built::packages/ holds no .deb after the build"
+            exit 1
+          fi
+          ls -l packages/*.deb
+          shasum -a 256 packages/*.deb
+
+      - name: Upload the package
+        uses: actions/upload-artifact@v4
+        with:
+          name: gracesplit-deb
+          path: packages/*.deb
+          if-no-files-found: error
