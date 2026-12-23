@@ -16,7 +16,7 @@ jobs:
       THEOS: /home/runner/theos
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install the build tools
         run: |
@@ -65,7 +65,9 @@ jobs:
             signer="ldid"
           fi
           echo "signer: $signer"
-          if ! make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless TARGET_CODESIGN="$signer" 2>&1 | tee /tmp/build.log; then
+          if ! make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless TARGET_CODESIGN="$signer" \
+              ADDITIONAL_CFLAGS="-Wno-error=unknown-warning-option" \
+              ADDITIONAL_OBJCFLAGS="-Wno-error=unknown-warning-option" 2>&1 | tee /tmp/build.log; then
             tail -n 20 /tmp/build.log | sed 's/%/%25/g' | sed 's/\r//g' | awk 'BEGIN{ORS="%0A"} {print}' > /tmp/annotation.txt
             echo "::error title=make package failed::$(cut -c1-1400 /tmp/annotation.txt)"
             exit 1
