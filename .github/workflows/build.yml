@@ -11,34 +11,40 @@ permissions:
 jobs:
   package:
     name: Theos rootless deb
-    runs-on: macos-13
-    env:
-      THEOS: /opt/theos
+    runs-on: macos-latest
     steps:
       - name: Check out the repository
         uses: actions/checkout@v4
 
-      - name: Install Theos and dpkg-deb
+      - name: Install the build tools
         run: |
           set -euo pipefail
-          brew install dpkg ldid
-          git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
-          ls -l "$THEOS/bin" || true
+          brew install dpkg ldid make
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+
+      - name: Set up Theos and an iOS SDK
+        run: |
+          set -euo pipefail
+          git clone --recursive https://github.com/theos/theos "$RUNNER_TEMP/theos"
+          echo "THEOS=$RUNNER_TEMP/theos" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/theos/sdks"
+          curl -fL https://github.com/theos/sdks/archive/refs/heads/master.tar.gz -o "$RUNNER_TEMP/sdks.tar.gz"
+          mkdir -p "$RUNNER_TEMP/sdks"
+          tar -xzf "$RUNNER_TEMP/sdks.tar.gz" -C "$RUNNER_TEMP/sdks"
+          cp -R "$RUNNER_TEMP"/sdks/sdks-master/*.sdk "$RUNNER_TEMP/theos/sdks/"
+          ls -1 "$RUNNER_TEMP/theos/sdks"
+          ls -1 "$RUNNER_TEMP/theos/bin" | head -n 20
 
       - name: Check the control fields
         run: |
           set -euo pipefail
-          module=$(grep -E '^Package:' control | head -n 1 | cut -d' ' -f2- || true)
-          version=$(grep -E '^Version:' control | head -n 1 | cut -d' ' -f2- || true)
-          arch=$(grep -E '^Architecture:' control | head -n 1 | cut -d' ' -f2- || true)
-          {
-            echo "package: ${module:-<missing>}"
-            echo "version: ${version:-<missing>}"
-            echo "architecture: ${arch:-<missing>}"
-          } | tee /tmp/control-summary.txt | while read -r line; do echo "$line"; done
+          module=$(grep -E '^Package:' control | head -n 1 | cut -d' ' -f2-)
+          version=$(grep -E '^Version:' control | head -n 1 | cut -d' ' -f2-)
+          arch=$(grep -E '^Architecture:' control | head -n 1 | cut -d' ' -f2-)
+          echo "package=${module:-<missing>} version=${version:-<missing>} architecture=${arch:-<missing>}"
           for field in "$module" "$version" "$arch"; do
             if [ -z "$field" ]; then
-              echo "::error title=control file incomplete::one of Package, Version or Architecture is missing%0A$(tr '\n' '%0A' < /tmp/control-summary.txt)"
+              echo "::error title=control file incomplete::one of Package, Version or Architecture is empty"
               exit 1
             fi
           done
@@ -46,16 +52,15 @@ jobs:
       - name: Build the package
         run: |
           set -euo pipefail
-          export PATH="$THEOS/bin:$PATH"
+          export PATH="$THEOS/bin:$(brew --prefix make)/libexec/gnubin:$PATH"
           if [ -x "$THEOS/bin/ldid" ]; then
-            signer="theos ldid"
+            echo "signer: theos ldid"
           elif command -v ldid >/dev/null; then
-            signer="homebrew ldid"
+            echo "signer: homebrew ldid"
           else
             echo "::error title=No signing tool::neither THEOS/bin/ldid nor homebrew ldid is present"
             exit 1
           fi
-          echo "signer: $signer"
           if ! make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless 2>&1 | tee /tmp/build.log; then
             tail -n 15 /tmp/build.log | sed 's/%/%25/g' | sed 's/\r//g' | awk 'BEGIN{ORS="%0A"} {print}' > /tmp/annotation.txt
             echo "::error title=make package failed::$(cut -c1-1400 /tmp/annotation.txt)"
@@ -78,3 +83,4 @@ jobs:
           name: gracesplit-deb
           path: packages/*.deb
           if-no-files-found: error
+          retention-days: 30
