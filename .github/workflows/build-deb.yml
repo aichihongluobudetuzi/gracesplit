@@ -1,4 +1,4 @@
-name: Build GraceSplit rootless deb
+name: Build GraceSplit deb
 on:
   push:
     branches: [feature/icon-swipe-split]
@@ -7,117 +7,35 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        scheme: [rootless, rootful]
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
-      - name: Install Theos dependencies
+      - name: Set up Theos
+        uses: Randomblock1/theos-action@main
+      - name: Apply icon swipe-to-split feature
+        run: python3 tools/apply_icon_swipe.py
+      - name: Build package
         run: |
-          brew install ldid make
-          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
-      - name: Set up Theos and iOS SDK
-        run: |
-          git clone --recursive https://github.com/theos/theos "$RUNNER_TEMP/theos"
-          echo "THEOS=$RUNNER_TEMP/theos" >> "$GITHUB_ENV"
-          mkdir -p "$RUNNER_TEMP/theos/sdks"
-          curl -fL https://github.com/theos/sdks/archive/refs/heads/master.tar.gz -o "$RUNNER_TEMP/sdks.tar.gz"
-          mkdir -p "$RUNNER_TEMP/sdks"
-          tar -xzf "$RUNNER_TEMP/sdks.tar.gz" -C "$RUNNER_TEMP/sdks"
-          cp -R "$RUNNER_TEMP/sdks"/sdks-master/*.sdk "$RUNNER_TEMP/theos/sdks/"
-      - name: Apply desktop icon swipe-to-split changes
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          import plistlib
-          root = Path('.')
-          def replace(path, old, new):
-              p = root / path
-              text = p.read_text()
-              if old not in text:
-                  raise SystemExit(f'Expected source anchor missing in {path}: {old[:100]!r}')
-              p.write_text(text.replace(old, new, 1))
-          replace('gracesplit/Globals.m', 'BOOL gsPrefIconMenu;\nBOOL gsPrefHoldPair = YES;', 'BOOL gsPrefIconMenu;\nBOOL gsPrefIconSwipeSplit = YES;\nBOOL gsPrefHoldPair = YES;')
-          replace('gracesplit/GraceSplit.h', 'extern BOOL gsPrefIconMenu;\nextern BOOL gsPrefHoldPair;', 'extern BOOL gsPrefIconMenu;\nextern BOOL gsPrefIconSwipeSplit;\nextern BOOL gsPrefHoldPair;')
-          replace('gracesplit/GraceSplit.h', 'void gsRegisterIconActions(void);', 'void gsInstallIconSwipeHook(void);\nvoid gsRegisterIconActions(void);')
-          replace('gracesplit/GraceSplit04.m', '    gsInstallSwitcherHooks();\n    static const uint8_t classCipher[10] = {', '    gsInstallSwitcherHooks();\n    gsInstallIconSwipeHook();\n    static const uint8_t classCipher[10] = {')
-          replace('gracesplit/GraceSplit04.m', '    BOOL iconMenu = gsPrefBool(@"iconMenu", YES);\n    BOOL holdPair = gsPrefBool(@"holdPair", YES);', '    BOOL iconMenu = gsPrefBool(@"iconMenu", YES);\n    BOOL iconSwipeSplit = gsPrefBool(@"iconSwipeSplit", YES);\n    BOOL holdPair = gsPrefBool(@"holdPair", YES);')
-          replace('gracesplit/GraceSplit04.m', '    gsPrefIconMenu = iconMenu;\n    gsPrefHoldPair = holdPair;', '    gsPrefIconMenu = iconMenu;\n    gsPrefIconSwipeSplit = iconSwipeSplit;\n    gsPrefHoldPair = holdPair;')
-          p = root / 'gracesplitprefs/Resources/GraceSplit.plist'
-          prefs = plistlib.loads(p.read_bytes())
-          items = prefs['items']
-          if not any(item.get('key') == 'iconSwipeSplit' for item in items):
-              index = next(i for i, item in enumerate(items) if item.get('key') == 'iconMenu')
-              items.insert(index + 1, {
-                  'subtitle': '在桌面图标上向上滑动，直接打开该 App 的分屏。',
-                  'sfSymbol': 'arrow.up.to.line.compact',
-                  'defaults': 'com.zer0.gracesplit', 'cell': 'PSSwitchCell',
-                  'cellClass': 'GSSwitchCell', 'label': '图标上滑分屏',
-                  'key': 'iconSwipeSplit',
-                  'PostNotification': 'com.zer0.gracesplit.settingschanged', 'default': True,
-              })
-              p.write_bytes(plistlib.dumps(prefs, fmt=plistlib.FMT_BINARY, sort_keys=False))
-          hook = r'''static IMP gsOrigIconViewLayoutSubviews;
-          static NSString *gsBundleIdFromIconView(UIView *view) {
-              id icon = nil;
-              SEL iconSelector = NSSelectorFromString(@"icon");
-              @try { if ([view respondsToSelector:iconSelector]) icon = ((id (*)(id, SEL))objc_msgSend)(view, iconSelector); } @catch (NSException *exception) {}
-              for (NSString *name in @[@"applicationBundleID", @"bundleIdentifier", @"bundleID"]) {
-                  SEL selector = NSSelectorFromString(name);
-                  @try {
-                      id value = [icon respondsToSelector:selector] ? ((id (*)(id, SEL))objc_msgSend)(icon, selector) : nil;
-                      if ([value isKindOfClass:[NSString class]] && [value length]) return value;
-                  } @catch (NSException *exception) {}
-              }
-              return nil;
-          }
-          static void gsIconSwipeSplitFired(UIPanGestureRecognizer *gesture) {
-              if (gsPrefEnabled != YES || gsPrefIconSwipeSplit != YES || gesture.state != UIGestureRecognizerStateEnded) return;
-              CGPoint translation = [gesture translationInView:gesture.view];
-              if (translation.y > -48.0 || fabs(translation.y) < fabs(translation.x) * 1.2) return;
-              NSString *bundleId = gsBundleIdFromIconView(gesture.view);
-              if (!bundleId.length || [bundleId isEqualToString:@"com.apple.springboard"]) return;
-              UIView *view = gesture.view;
-              CGPoint point = CGPointMake(CGRectGetMidX(view.bounds), CGRectGetMidY(view.bounds));
-              if (view.window) point = [view convertPoint:point toCoordinateSpace:view.window.screen.coordinateSpace];
-              gsOpenAppAtPoint(point, bundleId, 20, NO, YES);
-          }
-          static void gsIconViewLayoutSubviewsHook(id self, SEL _cmd) {
-              if (gsOrigIconViewLayoutSubviews) ((void (*)(id, SEL))gsOrigIconViewLayoutSubviews)(self, _cmd);
-              if (gsPrefEnabled != YES || gsPrefIconSwipeSplit != YES || ![self isKindOfClass:[UIView class]]) return;
-              UIView *view = self;
-              const void *key = @selector(gsIconSwipeSplitFired:);
-              if (objc_getAssociatedObject(view, key)) return;
-              _G61912705 *target = [_G61912705 new];
-              __weak UIView *weakView = view;
-              __weak _G61912705 *weakTarget = target;
-              target.block = ^{
-                  UIView *iconView = weakView;
-                  _G61912705 *strongTarget = weakTarget;
-                  UIPanGestureRecognizer *recognizer = objc_getAssociatedObject(iconView, @selector(gsIconSwipeSplitFired:));
-                  if (recognizer && strongTarget) gsIconSwipeSplitFired(recognizer);
-              };
-              UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:target action:@selector(fire:)];
-              pan.cancelsTouchesInView = NO;
-              pan.delaysTouchesBegan = NO;
-              objc_setAssociatedObject(view, key, pan, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-              objc_setAssociatedObject(pan, key, target, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-              [view addGestureRecognizer:pan];
-          }
-          void gsInstallIconSwipeHook(void) {
-              Class iconViewClass = NSClassFromString(@"SBIconView");
-              Method layout = class_getInstanceMethod(iconViewClass, @selector(layoutSubviews));
-              if (layout && !gsOrigIconViewLayoutSubviews) gsOrigIconViewLayoutSubviews = method_setImplementation(layout, (IMP)gsIconViewLayoutSubviewsHook);
-          }
-          '''
-          replace('gracesplit/GraceSplit12.m', 'void gsRegisterIconActions(void) {', hook + '\nvoid gsRegisterIconActions(void) {')
-          replace('gracesplit/GraceSplit12.m', '#import <fcntl.h>\n#import <netinet/in.h>', '#import <fcntl.h>\n#import <math.h>\n#import <netinet/in.h>')
-          PY
-      - name: Build rootless package
-        run: make clean package ARCHS="arm64 arm64e" FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
-      - name: Upload Debian packages
+          set -o pipefail
+          make clean package ARCHS="arm64 arm64e" FINALPACKAGE=1 \
+            ${{ matrix.scheme == 'rootless' && 'THEOS_PACKAGE_SCHEME=rootless' || 'THEOS_PACKAGE_SCHEME=' }} \
+            2>&1 | tee build-${{ matrix.scheme }}.log
+      - name: Upload build log
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: gracesplit-icon-swipe-rootless-deb
+          name: build-log-${{ matrix.scheme }}
+          path: build-${{ matrix.scheme }}.log
+          if-no-files-found: warn
+      - name: Upload Debian package
+        uses: actions/upload-artifact@v4
+        with:
+          name: gracesplit-icon-swipe-${{ matrix.scheme }}-deb
           path: packages/*.deb
           if-no-files-found: error
           retention-days: 30
