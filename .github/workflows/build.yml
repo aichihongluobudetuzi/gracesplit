@@ -25,6 +25,14 @@ jobs:
           sudo apt-get install -y build-essential fakeroot rsync curl perl zip git libxml2 xz-utils
           sudo apt-get install -y libtinfo6 || sudo apt-get install -y libtinfo5
           if ! sudo apt-get install -y ldid; then
+            mkdir -p /tmp/signer
+            curl -fL https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus7/ldid_linux_x86_64 -o /tmp/signer/ldid || true
+            if [ -s /tmp/signer/ldid ]; then
+              chmod +x /tmp/signer/ldid
+              echo "/tmp/signer" >> "$GITHUB_PATH"
+            fi
+          fi
+          if ! command -v ldid >/dev/null; then
             echo "::warning title=ldid unavailable::the staged Mach-O files are left unsigned"
           fi
 
