@@ -6,97 +6,12 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  macos:
-    name: Theos rootless deb on macOS
-    runs-on: macos-latest
-    env:
-      THEOS: ${{ github.workspace }}/theos
-    steps:
-      - name: Check out the repository
-        uses: actions/checkout@v5
-
-      - name: Set up Theos with the Xcode iOS SDK
-        run: |
-          set -euo pipefail
-          git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
-          if [ ! -d "$THEOS/makefiles" ]; then
-            echo "::error title=Theos clone incomplete::$THEOS/makefiles did not appear"
-            ls -1 "$THEOS" | head -n 20
-            exit 1
-          fi
-          echo "sdk: $(xcrun --sdk iphoneos --show-sdk-path)"
-          clang --version | head -n 2
-          echo "theos bin:"
-          ls -1 "$THEOS/bin" | head -n 30
-          if [ ! -x "$THEOS/bin/ldid" ]; then
-            echo "::warning title=ldid missing::the Theos bin has no ldid, falling back to codesign"
-            mkdir -p /tmp/signer
-            printf '#!/bin/sh\nargs=""\nfor a in "$@"; do\n  if [ "$a" = "-S" ]; then continue; fi\n  args="$args $a"\ndone\nexec codesign --force --sign - --timestamp=none $args\n' > /tmp/signer/ldid
-            chmod +x /tmp/signer/ldid
-            head -n 1 /tmp/signer/ldid
-          fi
-          if [ ! -x "$THEOS/bin/dpkg-deb" ] && ! command -v dpkg-deb >/dev/null; then
-            echo "installing dpkg for dpkg-deb"
-            brew install dpkg || true
-          fi
-          if [ ! -x "$THEOS/bin/dpkg-deb" ] && ! command -v dpkg-deb >/dev/null; then
-            echo "::error title=dpkg-deb missing::neither \$THEOS/bin/dpkg-deb nor a Homebrew dpkg-deb was found"
-            exit 1
-          fi
-
-      - name: Check the control fields
-        run: |
-          set -euo pipefail
-          module=$(grep -E '^Package:' control | head -n 1 | cut -d' ' -f2-)
-          version=$(grep -E '^Version:' control | head -n 1 | cut -d' ' -f2-)
-          arch=$(grep -E '^Architecture:' control | head -n 1 | cut -d' ' -f2-)
-          echo "package=${module:-<missing>} version=${version:-<missing>} architecture=${arch:-<missing>}"
-          for field in "$module" "$version" "$arch"; do
-            if [ -z "$field" ]; then
-              echo "::error title=control file incomplete::one of Package, Version or Architecture is empty"
-              exit 1
-            fi
-          done
-
-      - name: Build the package
-        run: |
-          set -euo pipefail
-          export PATH="$THEOS/bin:$PATH"
-          signer="$THEOS/bin/ldid"
-          [ -x "$signer" ] || signer="/tmp/signer/ldid"
-          echo "signer: $signer"
-          if ! make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless TARGET_CODESIGN="$signer" 2>&1 | tee /tmp/build.log; then
-            tail -n 40 /tmp/build.log | sed 's/%/%25/g' | sed 's/\r//g' | awk 'BEGIN{ORS="%0A"} {print}' > /tmp/annotation.txt
-            echo "::error title=make package failed::$(cut -c1-1400 /tmp/annotation.txt)"
-            exit 1
-          fi
-
-      - name: Check the package was built and signed
-        run: |
-          set -euo pipefail
-          if ! compgen -G "packages/*.deb" > /dev/null; then
-            echo "::error title=No package built::packages/ holds no .deb after the build"
-            exit 1
-          fi
-          ls -l packages/*.deb
-          shasum -a 256 packages/*.deb
-          dpkg-deb -I packages/*.deb | head -n 20 || "$THEOS/bin/dpkg-deb" -I packages/*.deb | head -n 20
-
-      - name: Upload the package
-        uses: actions/upload-artifact@v4
-        with:
-          name: gracesplit-deb-macos
-          path: packages/*.deb
-          if-no-files-found: error
-          retention-days: 30
-
   linux:
-    name: Theos rootless deb on Linux
+    name: Theos rootless deb (arm64)
     runs-on: ubuntu-22.04
-    continue-on-error: true
     env:
       THEOS: /home/runner/theos
     steps:
@@ -109,6 +24,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential fakeroot rsync curl perl zip git libxml2 xz-utils
           sudo apt-get install -y libtinfo6 || sudo apt-get install -y libtinfo5
+          if ! sudo apt-get install -y ldid; then
+            echo "::warning title=ldid unavailable::the staged Mach-O files are left unsigned"
+          fi
 
       - name: Set up Theos with the iOS toolchain and SDK
         run: |
@@ -124,42 +42,6 @@ jobs:
           fi
           "$THEOS/bin/install-sdk" latest
           ls -1 "$THEOS/sdks"
-
-      - name: Probe the clang arm64e pointer authentication support
-        run: |
-          set -euo pipefail
-          export PATH="$THEOS/toolchain/linux/iphone/bin:$THEOS/bin:$PATH"
-          clang --version | head -n 3
-          grad=""
-          if clang -target arm64e-apple-ios15.0 -fptrauth-objc-isa -Werror=unused-command-line-argument \
-              -fsyntax-only -x objective-c /dev/null >/dev/null 2>&1; then
-            grad="-fptrauth-objc-isa"
-            echo "clang accepts -fptrauth-objc-isa"
-          else
-            echo "::warning title=No isa signing flag::clang rejects -fptrauth-objc-isa, arm64e block isa signing may be missing"
-          fi
-          printf '#import <Foundation/Foundation.h>\nvoid gsProbe(NSMutableArray *arr) { int v = 7; void (^b)(void) = ^{ NSLog(@"%%d", v); }; [arr addObject:[b copy]]; }\n' > /tmp/probe.m
-          cat /tmp/probe.m
-          build_probe() {
-            name=$1
-            shift
-            clang -dynamiclib -arch arm64 -arch arm64e -miphoneos-version-min=16.0 -fobjc-arc -O0 \
-              "$@" -framework Foundation /tmp/probe.m -o "/tmp/$name.dylib"
-          }
-          echo "== without the flag"
-          if build_probe plain </dev/null; then python3 tools/pac.py /tmp/plain.dylib || true; else echo "::warning title=probe build failed::plain probe did not link"; fi
-          pac_flags=""
-          if [ -n "$grad" ]; then
-            echo "== with $grad"
-            if build_probe signed $grad </dev/null; then
-              if python3 tools/pac.py /tmp/signed.dylib | tee /tmp/pac-signed.txt && grep -q '^pac: PASS' /tmp/pac-signed.txt; then
-                pac_flags="$grad"
-              fi
-            else
-              echo "::warning title=probe build failed::building the probe with $grad did not link"
-            fi
-          fi
-          echo "PAC_FLAGS=$pac_flags" >> "$GITHUB_ENV"
 
       - name: Check the control fields
         run: |
@@ -185,30 +67,66 @@ jobs:
           elif command -v ldid >/dev/null; then
             signer="ldid"
           fi
-          echo "signer: $signer pac flags: ${PAC_FLAGS:-<none>}"
-          if ! make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless TARGET_CODESIGN="$signer" \
-              ADDITIONAL_CFLAGS="${PAC_FLAGS:-} -Wno-error=unknown-warning-option" \
-              ADDITIONAL_OBJCFLAGS="${PAC_FLAGS:-} -Wno-error=unknown-warning-option" 2>&1 | tee /tmp/build.log; then
-            tail -n 30 /tmp/build.log | sed 's/%/%25/g' | sed 's/\r//g' | awk 'BEGIN{ORS="%0A"} {print}' > /tmp/annotation.txt
+          echo "signer: $signer"
+          clang --version | head -n 3
+          if ! make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless ARCHS=arm64 \
+              TARGET_CODESIGN="$signer" 2>&1 | tee /tmp/build.log; then
+            tail -n 36 /tmp/build.log | sed 's/%/%25/g' | sed 's/\r//g' | awk 'BEGIN{ORS="%0A"} {print}' > /tmp/annotation.txt
             echo "::error title=make package failed::$(cut -c1-1400 /tmp/annotation.txt)"
             exit 1
           fi
 
-      - name: Check the package was built
+      - name: Check the package
         run: |
           set -euo pipefail
-          if ! compgen -G "packages/*.deb" > /dev/null; then
+          shopt -s nullglob
+          debs=(packages/*.deb)
+          if [ ${#debs[@]} -eq 0 ]; then
             echo "::error title=No package built::packages/ holds no .deb after the build"
             exit 1
           fi
-          ls -l packages/*.deb
-          sha256sum packages/*.deb
-          dpkg-deb -I packages/*.deb | head -n 20
+          deb="${debs[0]}"
+          ls -l "$deb"
+          sha256sum "$deb"
+          dpkg-deb -I "$deb"
+          arch=$(dpkg-deb -f "$deb" Architecture)
+          if [ "$arch" != "iphoneos-arm64" ]; then
+            echo "::error title=Wrong architecture::the package says '$arch', the build targets iphoneos-arm64"
+            exit 1
+          fi
+          root="/tmp/pkgcheck"
+          rm -rf "$root"
+          dpkg-deb -x "$deb" "$root"
+          for f in "$root/var/jb/Library/MobileSubstrate/DynamicLibraries/gracesplit.dylib" \
+                   "$root/var/jb/Library/MobileSubstrate/DynamicLibraries/gracesplit-app.dylib" \
+                   "$root/var/jb/Library/PreferenceBundles/gracesplitprefs.bundle/gracesplitprefs"; do
+            if [ ! -f "$f" ]; then
+              echo "::error title=Missing binary::$f is not in the package"
+              exit 1
+            fi
+            file "$f" | sed 's/%/%25/g'
+          done
+          for a in $(find "$root" -type f -name '*.dylib' -o -type f -name 'gracesplitprefs'); do
+            if file "$a" | grep -q arm64e; then
+              echo "::error title=arm64e slice present::$a carries an arm64e slice this toolchain cannot isa-sign"
+              exit 1
+            fi
+          done
+          echo "package verified: $deb"
+
+      - name: Attach the package to the latest-ci release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-ci
+          name: GraceSplit CI (rootless, arm64)
+          prerelease: true
+          files: packages/*.deb
+          fail_on_unmatched_files: true
 
       - name: Upload the package
         uses: actions/upload-artifact@v4
         with:
-          name: gracesplit-deb-linux
+          name: gracesplit-deb-rootless-arm64
           path: packages/*.deb
           if-no-files-found: error
           retention-days: 30

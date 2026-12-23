@@ -7,5 +7,5 @@ Description: 优雅分屏：浮窗、收纳条、上下分屏、组卡片（可�
 Maintainer: iosdump
 Author: iosdump
 Section: 分屏插件
-Architecture: iphoneos-arm64e
+Architecture: iphoneos-arm64
 Version: 1.0.0
