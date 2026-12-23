@@ -14,7 +14,3 @@
 @property (nonatomic, assign) SEL sel;
 - (void)fire:(NSNotification *)notification;
 @end
-
-@interface _G839a7caa : NSObject
-- (void)changed:(NSNotification *)notification;
-@end

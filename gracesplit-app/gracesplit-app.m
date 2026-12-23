@@ -14,7 +14,6 @@ static CGFloat reportedHeight;
 static CGFloat reportedWidth;
 static CGFloat reportedX;
 static NSHashTable *dockViews;
-static _G839a7caa *keyboardObserver;
 static _Ge92f0d0e *noopTarget;
 static _G42208692 *holdTarget;
 static NSMapTable *observerProxies;
@@ -55,6 +54,12 @@ static int externalGlobeToken = -1;
 
 static char savedImageKey;
 static char holdGestureKey;
+
+static NSMutableArray *observerTokens;
+static id inputModeObserverToken;
+static BOOL keyboardObserversAllowed;
+static BOOL keyboardObserversActive;
+static void (*origHostWillMoveToWindow)(id, SEL, id);
 
 static void (*origApplyInsets)(id, SEL, CGRect, CGFloat);
 static void (*origShowSwitcherShouldAutoHide)(id, SEL, BOOL);
@@ -114,6 +119,11 @@ static void keyboardAction(int token);
 static BOOL isKeyboardNotificationName(NSString *name);
 static BOOL isSystemImagePath(const char *path);
 static void removeObserverProxies(id center, id observer, NSNotificationName name, id object);
+static BOOL gsIsServiceOrExtensionProcess(void);
+static void gsHandleKeyboardNotification(NSNotification *notification);
+static void gsRemoveAllNotificationObservers(void);
+static void gsEnsureKeyboardObservers(void);
+static void hostWillMoveToWindowHook(UIView *self, SEL _cmd, UIWindow *window);
 
 static BOOL featureEnabled(void) {
     if (compactToken < 0) {
@@ -618,8 +628,7 @@ static BOOL viewObstructed(UIView *view, UIView *root, CGRect rect, NSArray *exc
 }
 @end
 
-@implementation _G839a7caa
-- (void)changed:(NSNotification *)notification {
+static void gsHandleKeyboardNotification(NSNotification *notification) {
     BOOL willHide = [notification.name isEqualToString:UIKeyboardWillHideNotification];
     CGRect endFrame = [notification.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
     installResizerHook();
@@ -711,7 +720,8 @@ static BOOL viewObstructed(UIView *view, UIView *root, CGRect rect, NSArray *exc
         }
     }
 }
-@end
+
+
 
 static void updateCompactTimer(void) {
     CGFloat radius = cornerRadiusValue();
@@ -986,6 +996,189 @@ static void removeObserverProxies(id center, id observer, NSNotificationName nam
     }
 }
 
+/* 方法编码解析：只为了在挂钩前核对「参数个数 / 对象参数个数」，签名不符就不挂。 */
+
+static const char *gsSkipQualifiers(const char *p) {
+    while (*p == 'r' || *p == 'n' || *p == 'N' || *p == 'o' || *p == 'O' ||
+           *p == 'R' || *p == 'V' || *p == 'A') {
+        p++;
+    }
+    return p;
+}
+
+static const char *gsSkipEncodedType(const char *p) {
+    p = gsSkipQualifiers(p);
+    switch (*p) {
+        case '\0':
+            return p;
+        case '@':
+            p++;
+            if (*p == '?') {
+                p++;
+            } else if (*p == '"') {
+                p++;
+                while (*p && *p != '"') {
+                    p++;
+                }
+                if (*p) {
+                    p++;
+                }
+            }
+            return p;
+        case '^':
+            return gsSkipEncodedType(p + 1);
+        case 'b':
+            p++;
+            while (*p >= '0' && *p <= '9') {
+                p++;
+            }
+            return p;
+        case '[': {
+            p++;
+            while (*p >= '0' && *p <= '9') {
+                p++;
+            }
+            const char *inner = gsSkipEncodedType(p);
+            return *inner == ']' ? inner + 1 : inner;
+        }
+        case '{':
+        case '(': {
+            char open = *p;
+            char close = open == '{' ? '}' : ')';
+            int depth = 0;
+            do {
+                if (*p == open) {
+                    depth++;
+                } else if (*p == close) {
+                    depth--;
+                }
+                p++;
+            } while (*p && depth > 0);
+            return p;
+        }
+        default:
+            return p + 1;
+    }
+}
+
+static void gsSkipEncodedOffset(const char **pp) {
+    const char *p = *pp;
+    if (*p == '+' || *p == '-') {
+        p++;
+    }
+    while (*p >= '0' && *p <= '9') {
+        p++;
+    }
+    *pp = p;
+}
+
+/* extraArgs: self 和 _cmd 之后的参数个数；objectArgs: 其中 '@' 类型参数的个数 */
+static BOOL gsMethodSignature(Method method, int extraArgs, int objectArgs) {
+    if (!method) {
+        return NO;
+    }
+    const char *encoding = method_getTypeEncoding(method);
+    if (!encoding || !*encoding) {
+        return NO;
+    }
+    const char *p = gsSkipEncodedType(encoding);
+    gsSkipEncodedOffset(&p);
+    int args = 0;
+    int objects = 0;
+    while (*p) {
+        const char *before = p;
+        const char *typeStart = gsSkipQualifiers(before);
+        p = gsSkipEncodedType(before);
+        gsSkipEncodedOffset(&p);
+        args++;
+        if (*typeStart == '@') {
+            objects++;
+        }
+        if (p == before) {
+            break;
+        }
+    }
+    if (args < 2) {
+        return NO;
+    }
+    args -= 2;
+    objects -= 1;
+    return args == extraArgs && objects == objectArgs;
+}
+
+static IMP gsInstallVerifiedHook(Class cls, SEL selector, BOOL classMethod,
+                                 int extraArgs, int objectArgs, IMP replacement, IMP *original) {
+    if (!cls || !selector || !replacement) {
+        return NULL;
+    }
+    Class target = classMethod ? object_getClass((id)cls) : cls;
+    Method method = class_getInstanceMethod(target, selector);
+    if (!gsMethodSignature(method, extraArgs, objectArgs)) {
+        return NULL;
+    }
+    IMP previous = method_setImplementation(method, replacement);
+    if (original) {
+        *original = previous;
+    }
+    return previous;
+}
+
+/* layoutSubviews 这类可能只是继承来的实现：核对编码后按需 addMethod，原实现记为 super 的 IMP */
+static void gsInstallLayoutHook(Class cls, IMP replacement, IMP *original) {
+    if (!cls || !replacement) {
+        return;
+    }
+    SEL selector = @selector(layoutSubviews);
+    Method own = class_getInstanceMethod(cls, selector);
+    Method inherited = class_getInstanceMethod(class_getSuperclass(cls), selector);
+    if (own && own != inherited) {
+        if (gsMethodSignature(own, 0, 0)) {
+            *original = method_setImplementation(own, replacement);
+        }
+    } else if (inherited && gsMethodSignature(inherited, 0, 0)) {
+        if (class_addMethod(cls, selector, replacement, method_getTypeEncoding(inherited))) {
+            *original = method_getImplementation(inherited);
+        }
+    }
+}
+
+static void gsInstallHostTeardownHook(Class cls) {
+    if (!cls) {
+        return;
+    }
+    SEL selector = @selector(willMoveToWindow:);
+    Method own = class_getInstanceMethod(cls, selector);
+    Method inherited = class_getInstanceMethod(class_getSuperclass(cls), selector);
+    if (own && own != inherited) {
+        if (gsMethodSignature(own, 1, 1)) {
+            origHostWillMoveToWindow = (void (*)(id, SEL, id))method_setImplementation(own, (IMP)hostWillMoveToWindowHook);
+        }
+    } else if (inherited && gsMethodSignature(inherited, 1, 1)) {
+        if (class_addMethod(cls, selector, (IMP)hostWillMoveToWindowHook, method_getTypeEncoding(inherited))) {
+            origHostWillMoveToWindow = (void (*)(id, SEL, id))method_getImplementation(inherited);
+        }
+    }
+}
+
+static void hostWillMoveToWindowHook(UIView *self, SEL _cmd, UIWindow *window) {
+    if (origHostWillMoveToWindow) {
+        origHostWillMoveToWindow(self, _cmd, window);
+    } else {
+        struct objc_super superInfo = {self, class_getSuperclass(objc_getClass("UIInputSetHostView"))};
+        ((void (*)(struct objc_super *, SEL, id))objc_msgSendSuper)(&superInfo, _cmd, window);
+    }
+    if (window) {
+        return;
+    }
+    if (hostView == self) {
+        hostView = nil;
+    }
+    /* 只在应用侧装过观察者时才整体回收：键盘宿主进程（InputUI/SpringBoard）里这里不能清 dock 状态与定时器 */
+    if (keyboardObserversAllowed) {
+        gsRemoveAllNotificationObservers();
+    }
+}
+
 static void applyInsetsHook(id self, SEL _cmd, CGRect frame, CGFloat duration) {
     SEL sel = @selector(clearInsetsWithDuration:);
     if (noAvoidActive() && [self respondsToSelector:sel]) {
@@ -1004,9 +1197,9 @@ static void installResizerHook(void) {
         return;
     }
     resizerHookInstalled = YES;
-    Method method = class_getInstanceMethod(cls, @selector(applyInsetsFromKeyboardFrame:duration:));
-    if (method) {
-        origApplyInsets = (void (*)(id, SEL, CGRect, CGFloat))method_setImplementation(method, (IMP)applyInsetsHook);
+    IMP previous = gsInstallVerifiedHook(cls, @selector(applyInsetsFromKeyboardFrame:duration:), NO, 2, 0, (IMP)applyInsetsHook, NULL);
+    if (previous) {
+        origApplyInsets = (void (*)(id, SEL, CGRect, CGFloat))previous;
     }
 }
 
@@ -1058,6 +1251,8 @@ static void hostLayoutSubviewsHook(UIView *self, SEL _cmd) {
         ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&superInfo, _cmd);
     }
     updateHostMask(self);
+    gsEnsureKeyboardObservers();
+    updateCompactTimer();
 }
 
 static NSInteger remapOrientation(NSInteger orientation) {
@@ -1469,15 +1664,7 @@ static void installAssistantHook(void) {
         return;
     }
     assistantClass = cls;
-    Method method = class_getInstanceMethod(cls, @selector(layoutSubviews));
-    Method superMethod = class_getInstanceMethod(class_getSuperclass(cls), @selector(layoutSubviews));
-    if (!method || method == superMethod) {
-        if (superMethod) {
-            class_addMethod(cls, @selector(layoutSubviews), (IMP)assistantLayoutSubviewsHook, method_getTypeEncoding(superMethod));
-        }
-    } else {
-        origAssistantLayoutSubviews = (void (*)(id, SEL))method_setImplementation(method, (IMP)assistantLayoutSubviewsHook);
-    }
+    gsInstallLayoutHook(cls, (IMP)assistantLayoutSubviewsHook, (IMP *)&origAssistantLayoutSubviews);
     assistantHookInstalled = YES;
 }
 
@@ -1621,7 +1808,114 @@ static void compactChanged(Class dockClass) {
     }
 }
 
+/* 进程门禁与通知观察者（token）管理 */
+
+static BOOL gsIsServiceOrExtensionProcess(void) {
+    NSBundle *bundle = [NSBundle mainBundle];
+    if (!bundle) {
+        return YES;
+    }
+    NSString *bundleID = bundle.bundleIdentifier;
+    NSString *bundlePath = bundle.bundlePath;
+    NSString *executableName = bundle.executablePath.lastPathComponent;
+    if ([bundleID isKindOfClass:[NSString class]]) {
+        if ([bundleID isEqualToString:@"com.apple.SafariViewService"]) {
+            return YES;
+        }
+        if ([bundleID containsString:@"ViewService"]) {
+            return YES;
+        }
+    }
+    if ([executableName isKindOfClass:[NSString class]] && [executableName hasSuffix:@"Service"]) {
+        return YES;
+    }
+    if ([bundlePath isKindOfClass:[NSString class]]) {
+        if ([bundlePath containsString:@"/Extensions/"]) {
+            return YES;
+        }
+        if ([bundlePath containsString:@"/XPCServices/"]) {
+            return YES;
+        }
+        if ([bundlePath hasSuffix:@".xpc"]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static void gsAddKeyboardNotificationObserver(NSNotificationName name) {
+    if (!name) {
+        return;
+    }
+    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+    id token = [center addObserverForName:name object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *notification) {
+        gsHandleKeyboardNotification(notification);
+    }];
+    if (!token) {
+        return;
+    }
+    if (!observerTokens) {
+        observerTokens = [NSMutableArray array];
+    }
+    [observerTokens addObject:token];
+}
+
+static void gsAddInputModeNotificationObserver(void) {
+    if (inputModeObserverToken) {
+        return;
+    }
+    inputModeObserverToken = [[NSNotificationCenter defaultCenter] addObserverForName:UITextInputCurrentInputModeDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *notification) {
+        typingActive = NO;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200000000), dispatch_get_main_queue(), ^{
+            /* hostView 是 __weak 静态量，延迟执行时宿主视图可能已经销毁 */
+            UIView *host = hostView;
+            if (!host || !host.window) {
+                return;
+            }
+            relayoutAssistant();
+        });
+    }];
+}
+
+static void gsRemoveAllNotificationObservers(void) {
+    keyboardObserversActive = NO;
+    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+    if (observerTokens.count) {
+        NSArray *tokens = [observerTokens copy];
+        [observerTokens removeAllObjects];
+        for (id token in tokens) {
+            [center removeObserver:token];
+        }
+    }
+    if (inputModeObserverToken) {
+        [center removeObserver:inputModeObserverToken];
+        inputModeObserverToken = nil;
+    }
+    if (compactTimer) {
+        [compactTimer invalidate];
+        compactTimer = nil;
+    }
+    [dockViews removeAllObjects];
+    externalGlobeShown = NO;
+}
+
+static void gsEnsureKeyboardObservers(void) {
+    if (!keyboardObserversAllowed || keyboardObserversActive) {
+        return;
+    }
+    keyboardObserversActive = YES;
+    NSArray *names = @[UIKeyboardWillShowNotification, UIKeyboardDidShowNotification,
+                       UIKeyboardDidChangeFrameNotification, UIKeyboardWillHideNotification];
+    for (NSNotificationName name in names) {
+        gsAddKeyboardNotificationObserver(name);
+    }
+    gsAddInputModeNotificationObserver();
+}
+
 __attribute__((constructor)) static void gracesplitAppInit(void) {
+    if (gsIsServiceOrExtensionProcess()) {
+        return;
+    }
     NSString *processName = [NSProcessInfo processInfo].processName;
     if (![processName isEqualToString:@"InputUI"] && ![processName isEqualToString:@"SpringBoard"]) {
         NSString *bundlePath = [NSBundle mainBundle].bundlePath;
@@ -1642,13 +1936,8 @@ __attribute__((constructor)) static void gracesplitAppInit(void) {
     }
     if (![processName isEqualToString:@"SpringBoard"]) {
         installAssistantHook();
-        if (![[NSProcessInfo processInfo].processName isEqualToString:@"InputUI"]) {
-            [[NSNotificationCenter defaultCenter] addObserverForName:UITextInputCurrentInputModeDidChangeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *notification) {
-                typingActive = NO;
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200000000), dispatch_get_main_queue(), ^{
-                    relayoutAssistant();
-                });
-            }];
+        if (![processName isEqualToString:@"InputUI"]) {
+            /* 输入法切换观察者统一由 token 机制安装（见 gsEnsureKeyboardObservers） */
             int token;
             notify_register_dispatch("com.zer0.gracesplit.kbradius", &token, dispatch_get_main_queue(), ^(int value) {
                 updateCompactTimer();
@@ -1661,42 +1950,19 @@ __attribute__((constructor)) static void gracesplitAppInit(void) {
             });
         }
         Class cls;
-        Method method;
         cls = objc_getClass("UIInputSwitcher");
-        method = class_getInstanceMethod(cls, @selector(showSwitcherShouldAutoHide:));
-        if (method) {
-            origShowSwitcherShouldAutoHide = (void (*)(id, SEL, BOOL))method_setImplementation(method, (IMP)showSwitcherShouldAutoHideHook);
-        }
+        gsInstallVerifiedHook(cls, @selector(showSwitcherShouldAutoHide:), NO, 1, 0, (IMP)showSwitcherShouldAutoHideHook, (IMP *)&origShowSwitcherShouldAutoHide);
         cls = objc_getClass("UIInputSwitcherView");
-        method = class_getInstanceMethod(cls, @selector(showAsPopupForKey:inLayout:));
-        if (method) {
-            origShowAsPopup = (void (*)(id, SEL, id, id))method_setImplementation(method, (IMP)showAsPopupHook);
-        }
+        gsInstallVerifiedHook(cls, @selector(showAsPopupForKey:inLayout:), NO, 2, 2, (IMP)showAsPopupHook, (IMP *)&origShowAsPopup);
         cls = objc_getClass("UIInputSwitcher");
-        method = class_getInstanceMethod(cls, @selector(_showSwitcherViewAsHUD));
-        if (method) {
-            origShowSwitcherHUD = (void (*)(id, SEL))method_setImplementation(method, (IMP)showSwitcherHUDHook);
-        }
+        gsInstallVerifiedHook(cls, @selector(_showSwitcherViewAsHUD), NO, 0, 0, (IMP)showSwitcherHUDHook, (IMP *)&origShowSwitcherHUD);
         cls = objc_getClass("UISystemInputAssistantViewController");
-        if (cls) {
-            method = class_getInstanceMethod(cls, @selector(shouldBeShownForInputDelegate:inputViews:));
-            if (method) {
-                origShouldBeShown = (BOOL (*)(id, SEL, id, id))method_setImplementation(method, (IMP)shouldBeShownHook);
-            }
-        }
-        isInputUI = [[NSProcessInfo processInfo].processName isEqualToString:@"InputUI"];
-        cls = objc_getClass("UIInputSetHostView");
-        hostClass = cls;
-        if (cls) {
-            method = class_getInstanceMethod(cls, @selector(layoutSubviews));
-            Method superMethod = class_getInstanceMethod(class_getSuperclass(cls), @selector(layoutSubviews));
-            if (!method || method == superMethod) {
-                if (superMethod) {
-                    class_addMethod(cls, @selector(layoutSubviews), (IMP)hostLayoutSubviewsHook, method_getTypeEncoding(superMethod));
-                }
-            } else {
-                origHostLayoutSubviews = (void (*)(id, SEL))method_setImplementation(method, (IMP)hostLayoutSubviewsHook);
-            }
+        gsInstallVerifiedHook(cls, @selector(shouldBeShownForInputDelegate:inputViews:), NO, 2, 2, (IMP)shouldBeShownHook, (IMP *)&origShouldBeShown);
+        isInputUI = [processName isEqualToString:@"InputUI"];
+        hostClass = objc_getClass("UIInputSetHostView");
+        if (hostClass) {
+            gsInstallLayoutHook(hostClass, (IMP)hostLayoutSubviewsHook, (IMP *)&origHostLayoutSubviews);
+            gsInstallHostTeardownHook(hostClass);
         }
         notify_register_dispatch("com.zer0.gracesplit.kbradius", &radiusToken, dispatch_get_main_queue(), ^(int value) {
             refreshHostViews();
@@ -1705,14 +1971,8 @@ __attribute__((constructor)) static void gracesplitAppInit(void) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500000000), dispatch_get_main_queue(), ^{
             refreshHostViews();
         });
-        isInputUI = [[NSProcessInfo processInfo].processName isEqualToString:@"InputUI"];
         cls = objc_getClass("UIKBScreenTraits");
-        if (cls) {
-            method = class_getInstanceMethod(cls, @selector(initWithScreen:orientation:allowFloating:ignoreRemoteKeyboard:));
-            if (method) {
-                origInitWithScreen = (id (*)(id, SEL, id, NSInteger, BOOL, BOOL))method_setImplementation(method, (IMP)initWithScreenHook);
-            }
-        }
+        gsInstallVerifiedHook(cls, @selector(initWithScreen:orientation:allowFloating:ignoreRemoteKeyboard:), NO, 4, 1, (IMP)initWithScreenHook, (IMP *)&origInitWithScreen);
         notify_register_dispatch("com.zer0.gracesplit.kborient", &orientToken, dispatch_get_main_queue(), ^(int value) {
             orientationChanged();
         });
@@ -1722,82 +1982,34 @@ __attribute__((constructor)) static void gracesplitAppInit(void) {
             });
         }
         Class keyboardImplClass = objc_getClass("UIKeyboardImpl");
-        if (keyboardImplClass) {
-            method = class_getClassMethod(keyboardImplClass, @selector(showsGlobeAndDictationKeysExternally));
-            if (method) {
-                origShowsGlobeAndDictation = (BOOL (*)(id, SEL))method_setImplementation(method, (IMP)showsGlobeAndDictationHook);
-            }
-        }
+        gsInstallVerifiedHook(keyboardImplClass, @selector(showsGlobeAndDictationKeysExternally), YES, 0, 0, (IMP)showsGlobeAndDictationHook, (IMP *)&origShowsGlobeAndDictation);
         installResizerHook();
         cls = [NSNotificationCenter class];
-        method = class_getInstanceMethod(cls, @selector(addObserver:selector:name:object:));
-        if (method) {
-            origAddObserver = (void (*)(id, SEL, id, SEL, NSNotificationName, id))method_setImplementation(method, (IMP)addObserverHook);
-        }
-        method = class_getInstanceMethod(cls, @selector(addObserverForName:object:queue:usingBlock:));
-        if (method) {
-            origAddObserverForName = (id (*)(id, SEL, NSNotificationName, id, NSOperationQueue *, void (^)(NSNotification *)))method_setImplementation(method, (IMP)addObserverForNameHook);
-        }
-        method = class_getInstanceMethod(cls, @selector(removeObserver:));
-        if (method) {
-            origRemoveObserver = (void (*)(id, SEL, id))method_setImplementation(method, (IMP)removeObserverHook);
-        }
-        method = class_getInstanceMethod(cls, @selector(removeObserver:name:object:));
-        if (method) {
-            origRemoveObserverNameObject = (void (*)(id, SEL, id, NSNotificationName, id))method_setImplementation(method, (IMP)removeObserverNameObjectHook);
-        }
+        gsInstallVerifiedHook(cls, @selector(addObserver:selector:name:object:), NO, 4, 3, (IMP)addObserverHook, (IMP *)&origAddObserver);
+        gsInstallVerifiedHook(cls, @selector(addObserverForName:object:queue:usingBlock:), NO, 4, 4, (IMP)addObserverForNameHook, (IMP *)&origAddObserverForName);
+        gsInstallVerifiedHook(cls, @selector(removeObserver:), NO, 1, 1, (IMP)removeObserverHook, (IMP *)&origRemoveObserver);
+        gsInstallVerifiedHook(cls, @selector(removeObserver:name:object:), NO, 3, 3, (IMP)removeObserverNameObjectHook, (IMP *)&origRemoveObserverNameObject);
         SEL overlapSel = @selector(verticalOverlapForView:usingKeyboardInfo:);
         Method sceneMethod = nil;
         cls = objc_getClass("UIKeyboardSceneDelegate");
         if (cls) {
             sceneMethod = class_getInstanceMethod(cls, overlapSel);
-            if (sceneMethod) {
-                origVerticalOverlapScene = (CGFloat (*)(id, SEL, id, id))method_setImplementation(sceneMethod, (IMP)verticalOverlapSceneHook);
-            }
+            gsInstallVerifiedHook(cls, overlapSel, NO, 2, 2, (IMP)verticalOverlapSceneHook, (IMP *)&origVerticalOverlapScene);
         }
         cls = objc_getClass("UIInputResponderController");
-        if (cls) {
-            method = class_getInstanceMethod(cls, overlapSel);
-            if (method && method != sceneMethod) {
-                origVerticalOverlapResponder = (CGFloat (*)(id, SEL, id, id))method_setImplementation(method, (IMP)verticalOverlapResponderHook);
-            }
+        if (cls && class_getInstanceMethod(cls, overlapSel) != sceneMethod) {
+            gsInstallVerifiedHook(cls, overlapSel, NO, 2, 2, (IMP)verticalOverlapResponderHook, (IMP *)&origVerticalOverlapResponder);
         }
         Class layoutStarClass = objc_getClass("UIKeyboardLayoutStar");
-        if (layoutStarClass) {
-            method = class_getInstanceMethod(layoutStarClass, @selector(setKeyplaneName:));
-            if (method) {
-                origSetKeyplaneName = (void (*)(id, SEL, NSString *))method_setImplementation(method, (IMP)setKeyplaneNameHook);
-            }
-        }
+        gsInstallVerifiedHook(layoutStarClass, @selector(setKeyplaneName:), NO, 1, 1, (IMP)setKeyplaneNameHook, (IMP *)&origSetKeyplaneName);
         cls = objc_getClass("UIKBKeyplaneView");
-        if (cls) {
-            method = class_getInstanceMethod(cls, @selector(cacheKey));
-            if (method) {
-                origCacheKey = (NSString *(*)(id, SEL))method_setImplementation(method, (IMP)cacheKeyHook);
-            }
-        }
-        if (layoutStarClass) {
-            method = class_getInstanceMethod(layoutStarClass, @selector(globeKeyDisplaysAsEmojiKey));
-            if (method) {
-                origGlobeKeyDisplaysAsEmoji = (BOOL (*)(id, SEL))method_setImplementation(method, (IMP)globeKeyDisplaysAsEmojiHook);
-            }
-        }
-        if (keyboardImplClass) {
-            method = class_getInstanceMethod(object_getClass(keyboardImplClass), @selector(deviceSpecificPaddingForInterfaceOrientation:inputMode:));
-            if (method) {
-                origDeviceSpecificPadding = (UIEdgeInsets (*)(id, SEL, NSInteger, id))method_setImplementation(method, (IMP)deviceSpecificPaddingHook);
-            }
-        }
+        gsInstallVerifiedHook(cls, @selector(cacheKey), NO, 0, 0, (IMP)cacheKeyHook, (IMP *)&origCacheKey);
+        gsInstallVerifiedHook(layoutStarClass, @selector(globeKeyDisplaysAsEmojiKey), NO, 0, 0, (IMP)globeKeyDisplaysAsEmojiHook, (IMP *)&origGlobeKeyDisplaysAsEmoji);
+        gsInstallVerifiedHook(keyboardImplClass, @selector(deviceSpecificPaddingForInterfaceOrientation:inputMode:), YES, 2, 1, (IMP)deviceSpecificPaddingHook, (IMP *)&origDeviceSpecificPadding);
         Class dockClass = objc_getClass("UIKeyboardDockView");
         if (dockClass) {
-            method = class_getInstanceMethod(dockClass, @selector(layoutSubviews));
-            if (method) {
-                origDockLayoutSubviews = (void (*)(id, SEL))method_setImplementation(method, (IMP)dockLayoutSubviewsHook);
-            }
-            method = class_getInstanceMethod(dockClass, @selector(_dockItemButtonWasTapped:withEvent:));
-            if (method) {
-                origDockItemTapped = (void (*)(id, SEL, id, id))method_setImplementation(method, (IMP)dockItemTappedHook);
-            }
+            gsInstallVerifiedHook(dockClass, @selector(layoutSubviews), NO, 0, 0, (IMP)dockLayoutSubviewsHook, (IMP *)&origDockLayoutSubviews);
+            gsInstallVerifiedHook(dockClass, @selector(_dockItemButtonWasTapped:withEvent:), NO, 2, 2, (IMP)dockItemTappedHook, (IMP *)&origDockItemTapped);
         }
         notify_register_dispatch("com.zer0.gracesplit.kbcorners", &cornersToken, dispatch_get_main_queue(), ^(int value) {
             cornersChanged(dockClass);
@@ -1816,15 +2028,9 @@ __attribute__((constructor)) static void gracesplitAppInit(void) {
         ![processName isEqualToString:@"SpringBoard"] &&
         ![[NSBundle mainBundle].bundleIdentifier isEqualToString:@"com.apple.springboard"]) {
         Class cls = objc_getClass("WKWebView");
-        if (cls) {
-            Method method = class_getInstanceMethod(cls, @selector(_beginAnimatedResizeWithUpdates:));
-            if (method) {
-                origWebViewResize = (void (*)(id, SEL, void (^)(void)))method_setImplementation(method, (IMP)webViewResizeHook);
-            }
-        }
-        keyboardObserver = [_G839a7caa new];
-        for (NSNotificationName name in @[UIKeyboardWillShowNotification, UIKeyboardDidShowNotification, UIKeyboardDidChangeFrameNotification, UIKeyboardWillHideNotification]) {
-            [[NSNotificationCenter defaultCenter] addObserver:keyboardObserver selector:@selector(changed:) name:name object:nil];
-        }
+        gsInstallVerifiedHook(cls, @selector(_beginAnimatedResizeWithUpdates:), NO, 1, 1, (IMP)webViewResizeHook, (IMP *)&origWebViewResize);
+        /* 键盘通知改用 block token：由 gsRemoveAllNotificationObservers 集中移除，不再依赖 selector 观察者对象 */
+        keyboardObserversAllowed = YES;
+        gsEnsureKeyboardObservers();
     }
 }
