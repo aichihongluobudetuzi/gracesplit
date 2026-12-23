@@ -79,7 +79,11 @@ jobs:
           clang --version | head -n 3
           if ! make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless ARCHS=arm64 \
               TARGET_CODESIGN="$signer" 2>&1 | tee /tmp/build.log; then
-            tail -n 36 /tmp/build.log | sed 's/%/%25/g' | sed 's/\r//g' | awk 'BEGIN{ORS="%0A"} {print}' > /tmp/annotation.txt
+            { grep -aE 'error:|Error [0-9]|undefined|-Werror|No such file|No rule to make' /tmp/build.log | tail -n 10
+              echo '---- last lines ----'
+              tail -n 6 /tmp/build.log
+            } | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' | sed 's/%/%25/g' | sed 's/\r//g' \
+              | awk 'BEGIN{ORS="%0A"} {print}' > /tmp/annotation.txt
             echo "::error title=make package failed::$(cut -c1-1400 /tmp/annotation.txt)"
             exit 1
           fi
