@@ -111,12 +111,18 @@ void gsInstallIconSwipeHook(void) {
 
 
 def patch_makefile():
-    for target in ("gracesplit_CFLAGS := ", "gracesplit-app_CFLAGS := "):
-        replace(
-            "Makefile",
-            target + "-fobjc-arc",
-            target + "-Wno-error=unknown-warning-option -fobjc-arc",
-        )
+    for name in ("Makefile", "gracesplitprefs/Makefile"):
+        p = ROOT / name
+        lines = []
+        for line in p.read_text(encoding="utf-8").splitlines(True):
+            if "_CFLAGS :=" in line and line.lstrip().startswith(tuple(
+                f"{t}_CFLAGS :=" for t in ("gracesplit", "gracesplit-app", "gracesplitprefs")
+            )):
+                line = line.replace(" -Wno-unused-but-set-global", "")
+                if "Wno-error=unknown-warning-option" not in line:
+                    line = line.rstrip("\n") + " -Wno-error=unknown-warning-option\n"
+            lines.append(line)
+        p.write_text("".join(lines), encoding="utf-8")
 
 
 def add_preference():
