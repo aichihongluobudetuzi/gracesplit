@@ -458,7 +458,6 @@ void gsEnsureKeyboardWindow(void) {
 void gsSendKeyboardAction(NSInteger code) {
     _G573996df *item = gsSplitItem(gsFocusedSplitRole);
     int pid = [[item.app processState] pid];
-    double height = 0;
     if (pid > 0) {
         if (gsKeyboardActionToken < 0) {
             notify_register_check("com.zer0.gracesplit.kbaction", &gsKeyboardActionToken);
@@ -981,11 +980,7 @@ void gsKeyboardButtonAction(NSInteger code, BOOL openSettings, BOOL ignore) {
     if (openSettings) {
         NSURL *url = [NSURL URLWithString:@"prefs:root=General&path=Keyboard"];
         [UIApplication.sharedApplication openURL:url options:@{}
-                              completionHandler:^(BOOL success) {
-                                  if (!success) {
-                                      [UIApplication.sharedApplication openURL:url];
-                                  }
-                              }];
+                              completionHandler:nil];
     } else if (!ignore) {
         gsSendKeyboardAction(code);
     }

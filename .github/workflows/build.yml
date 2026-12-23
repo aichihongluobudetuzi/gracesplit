@@ -6,75 +6,144 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  package:
-    name: Theos rootless deb
-    runs-on: macos-14
+  linux:
+    name: Theos rootless deb (arm64)
+    runs-on: ubuntu-22.04
     env:
-      THEOS: /opt/theos
+      THEOS: /home/runner/theos
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
-      - name: Install Theos and dpkg-deb
+      - name: Install the build tools
         run: |
           set -euo pipefail
-          brew install dpkg ldid
+          sudo apt-get update
+          sudo apt-get install -y build-essential fakeroot rsync curl perl zip git libxml2 xz-utils
+          sudo apt-get install -y libtinfo6 || sudo apt-get install -y libtinfo5 || true
+          if ! command -v ldid >/dev/null 2>&1; then
+            if ! sudo apt-get install -y ldid >/dev/null 2>&1; then
+              mkdir -p /tmp/signer
+              curl -fL https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus7/ldid_linux_x86_64 -o /tmp/signer/ldid || true
+              if [ -s /tmp/signer/ldid ]; then
+                chmod +x /tmp/signer/ldid
+                echo "/tmp/signer" >> "$GITHUB_PATH"
+              fi
+            fi
+          fi
+          if ! command -v ldid >/dev/null 2>&1; then
+            echo "::warning title=ldid unavailable::the staged Mach-O files are left unsigned"
+          fi
+
+      - name: Set up Theos with the iOS toolchain and SDK
+        run: |
+          set -euo pipefail
           git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
-          ls -l "$THEOS/bin" || true
+          mkdir -p "$THEOS/toolchain"
+          curl -fL https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-x86_64.tar.xz -o /tmp/toolchain.tar.xz
+          tar -xJf /tmp/toolchain.tar.xz -C "$THEOS/toolchain"
+          if [ ! -x "$THEOS/toolchain/linux/iphone/bin/clang" ]; then
+            echo "::error title=Toolchain missing::\$THEOS/toolchain/linux/iphone/bin/clang did not appear after unpacking"
+            ls -1 "$THEOS/toolchain" || true
+            exit 1
+          fi
+          "$THEOS/bin/install-sdk" latest
+          ls -1 "$THEOS/sdks"
 
       - name: Check the control fields
         run: |
           set -euo pipefail
-          module=$(grep -E '^Package:' control | head -n 1 | cut -d' ' -f2- || true)
-          version=$(grep -E '^Version:' control | head -n 1 | cut -d' ' -f2- || true)
-          arch=$(grep -E '^Architecture:' control | head -n 1 | cut -d' ' -f2- || true)
-          {
-            echo "package: ${module:-<missing>}"
-            echo "version: ${version:-<missing>}"
-            echo "architecture: ${arch:-<missing>}"
-          } | tee /tmp/control-summary.txt | while read -r line; do echo "$line"; done
-          for field in "$module" "$version" "$arch"; do
-            if [ -z "$field" ]; then
-              echo "::error title=control file incomplete::one of Package, Version or Architecture is missing%0A$(tr '\n' '%0A' < /tmp/control-summary.txt)"
-              exit 1
-            fi
-          done
+          module=$(grep -E '^Package:' control | head -n 1 | cut -d' ' -f2-)
+          version=$(grep -E '^Version:' control | head -n 1 | cut -d' ' -f2-)
+          arch=$(grep -E '^Architecture:' control | head -n 1 | cut -d' ' -f2-)
+          echo "package=${module:-<missing>} version=${version:-<missing>} architecture=${arch:-<missing>}"
+          missing=""
+          [ -n "$module" ] || missing="$missing Package"
+          [ -n "$version" ] || missing="$missing Version"
+          [ -n "$arch" ] || missing="$missing Architecture"
+          if [ -n "$missing" ]; then
+            echo "::error title=control file incomplete::empty field(s):$missing"
+            exit 1
+          fi
 
       - name: Build the package
         run: |
           set -euo pipefail
-          export PATH="$THEOS/bin:$PATH"
-          if [ -x "$THEOS/bin/ldid" ]; then
-            signer="theos ldid"
-          elif command -v ldid >/dev/null; then
-            signer="homebrew ldid"
-          else
-            echo "::error title=No signing tool::neither THEOS/bin/ldid nor homebrew ldid is present"
-            exit 1
+          export PATH="$THEOS/toolchain/linux/iphone/bin:$THEOS/bin:$PATH"
+          signer="true"
+          if command -v ldid >/dev/null 2>&1; then
+            signer="$(command -v ldid)"
+          fi
+          if [ "$signer" = true ]; then
+            echo "::warning title=No signer::the Mach-O files are staged unsigned"
           fi
           echo "signer: $signer"
-          if ! make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless 2>&1 | tee /tmp/build.log; then
-            tail -n 15 /tmp/build.log | sed 's/%/%25/g' | sed 's/\r//g' | awk 'BEGIN{ORS="%0A"} {print}' > /tmp/annotation.txt
+          clang --version | head -n 3
+          if ! make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless ARCHS=arm64 \
+              TARGET_CODESIGN="$signer" 2>&1 | tee /tmp/build.log; then
+            { grep -aE 'error:|Error [0-9]|undefined|-Werror|No such file|No rule to make' /tmp/build.log | tail -n 10
+              echo '---- last lines ----'
+              tail -n 6 /tmp/build.log
+            } | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' | sed 's/%/%25/g' | sed 's/\r//g' \
+              | awk 'BEGIN{ORS="%0A"} {print}' > /tmp/annotation.txt
             echo "::error title=make package failed::$(cut -c1-1400 /tmp/annotation.txt)"
             exit 1
           fi
 
-      - name: List the built packages
+      - name: Check the package
         run: |
           set -euo pipefail
-          if ! compgen -G "packages/*.deb" > /dev/null; then
+          shopt -s nullglob
+          debs=(packages/*.deb)
+          if [ ${#debs[@]} -eq 0 ]; then
             echo "::error title=No package built::packages/ holds no .deb after the build"
             exit 1
           fi
-          ls -l packages/*.deb
-          shasum -a 256 packages/*.deb
+          deb="${debs[0]}"
+          ls -l "$deb"
+          sha256sum "$deb"
+          dpkg-deb -I "$deb"
+          arch=$(dpkg-deb -f "$deb" Architecture)
+          if [ "$arch" != "iphoneos-arm64" ]; then
+            echo "::error title=Wrong architecture::the package says '$arch', the build targets iphoneos-arm64"
+            exit 1
+          fi
+          root="/tmp/pkgcheck"
+          rm -rf "$root"
+          dpkg-deb -x "$deb" "$root"
+          for f in "$root/var/jb/Library/MobileSubstrate/DynamicLibraries/gracesplit.dylib" \
+                   "$root/var/jb/Library/MobileSubstrate/DynamicLibraries/gracesplit-app.dylib" \
+                   "$root/var/jb/Library/PreferenceBundles/gracesplitprefs.bundle/gracesplitprefs"; do
+            if [ ! -f "$f" ]; then
+              echo "::error title=Missing binary::$f is not in the package"
+              exit 1
+            fi
+            file "$f" | sed 's/%/%25/g'
+          done
+          for a in $(find "$root" \( -type f -name '*.dylib' -o -type f -name 'gracesplitprefs' \) -print); do
+            if file "$a" | grep -q arm64e; then
+              echo "::error title=arm64e slice present::$a carries an arm64e slice this toolchain cannot isa-sign"
+              exit 1
+            fi
+          done
+          echo "package verified: $deb"
+
+      - name: Attach the package to the latest-ci release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-ci
+          name: GraceSplit CI (rootless, arm64)
+          prerelease: true
+          files: packages/*.deb
+          fail_on_unmatched_files: true
 
       - name: Upload the package
         uses: actions/upload-artifact@v4
         with:
-          name: gracesplit-deb
+          name: gracesplit-deb-rootless-arm64
           path: packages/*.deb
           if-no-files-found: error
+          retention-days: 30

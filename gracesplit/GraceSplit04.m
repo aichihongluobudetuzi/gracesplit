@@ -77,7 +77,7 @@ __attribute__((visibility("default"))) int gs_b0(int operation, const char *iden
         return -1;
     }
     GSBridgeTable *table = (GSBridgeTable *)outTable;
-    memset(table, 0, 0xd0);
+    memset((void *)table, 0, 0xd0);
     table->version = 1;
     table->size = 0xd8;
     table->functions[0] = (void *)gsOpenFloatWindow;
