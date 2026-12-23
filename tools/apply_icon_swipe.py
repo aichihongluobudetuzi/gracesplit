@@ -110,6 +110,15 @@ void gsInstallIconSwipeHook(void) {
 '''
 
 
+def patch_makefile():
+    for target in ("gracesplit_CFLAGS := ", "gracesplit-app_CFLAGS := "):
+        replace(
+            "Makefile",
+            target + "-fobjc-arc",
+            target + "-Wno-error=unknown-warning-option -fobjc-arc",
+        )
+
+
 def add_preference():
     p = ROOT / "gracesplitprefs/Resources/GraceSplit.plist"
     data = plistlib.loads(p.read_bytes())
@@ -178,6 +187,7 @@ def main():
         HOOK + "void gsRegisterIconActions(void) {",
     )
     add_preference()
+    patch_makefile()
     print("icon swipe-to-split feature applied")
 
 
